@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+.venv/
+.env*
+.secret*
+instance/
+private/
+*.sqlite*
+*.db*
+*.token
+*.log
+*.zip
+*.tar*
+.ruff_cache/
+.playwright/
