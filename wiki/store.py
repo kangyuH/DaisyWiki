@@ -13,10 +13,11 @@ import uuid
 import zipfile
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
 from . import discussion
-from .content import IMAGE, Catalog, check, digest, key, label, pack, render, unpack
+from .content import IMAGE, Catalog, check, digest, image_paths, key, label, pack, render, unpack
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS libraries(
@@ -67,6 +68,9 @@ class Store:
         self.root = Path(root).resolve()
         self.objects = self.root / "objects"
         self.objects.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # Cache only paths derived from immutable Markdown. Version selection and
+        # library-specific media lookup still run on every request.
+        self.image_references = lru_cache(maxsize=8)(self._image_references)
         self.database = self.root / "library.sqlite"
         with closing(sqlite3.connect(self.database)) as db:
             db.execute("PRAGMA journal_mode=WAL")
@@ -100,6 +104,14 @@ class Store:
         data = (self.objects / (sha + suffix)).read_bytes()
         check(digest(data) == sha, "内容校验失败，请从备份恢复", 500)
         return data
+
+    def _image_references(self, blobs):
+        paths = set()
+        for blob in blobs:
+            data = self.load(blob)
+            if b"!" in data:
+                paths.update(image_paths(unpack(data)[1]))
+        return frozenset(paths)
 
     def create(self, library, name, pages, media=None, publish=False):
         """An offline import is atomic and never replaces an existing library."""
@@ -168,9 +180,9 @@ class Session:
             return self.published
         return self.one("SELECT seq FROM releases WHERE lib=? AND seq=?", number(version))["seq"]
 
-    def _pages(self, seq):
-        rows = self.sql(
-            """SELECT r.page,r.seq,r.meta,c.actor,c.at FROM revisions r
+    def _revisions(self, seq):
+        return self.sql(
+            """SELECT r.page,r.seq,r.meta,r.blob,c.actor,c.at FROM revisions r
             JOIN changes c ON c.lib=r.lib AND c.seq=r.seq
             JOIN (SELECT page,MAX(seq) seq FROM revisions WHERE lib=? AND seq<=? GROUP BY page) latest
             ON latest.page=r.page AND latest.seq=r.seq
@@ -178,9 +190,11 @@ class Session:
             seq,
             self.lib,
         )
+
+    def _pages(self, seq):
         return {
             r["page"]: dict(json.loads(r["meta"]), revision=r["seq"], actor=r["actor"], at=r["at"])
-            for r in rows
+            for r in self._revisions(seq)
         }
 
     def _row(self, page, revision):
@@ -191,15 +205,24 @@ class Session:
     def _body(self, row):
         return unpack(self.store.load(row["blob"]))[1]
 
-    def _image(self, path):
-        return self.store.load(
-            self.one("SELECT blob FROM media WHERE lib=? AND path=?", path)["blob"], ".img"
-        )
+    def _files(self, seq):
+        # Backups retain every attachment, including unreferenced and draft files.
+        # Only the selected revisions can make a stored image visible.
+        pages = {r["page"]: r["blob"] for r in self._revisions(seq)}
+        paths = self.store.image_references(tuple(pages.values()))
+        media = {
+            r["path"]: r["blob"]
+            for r in self.sql("SELECT path,blob FROM media WHERE lib=? ORDER BY path")
+            if r["path"] in paths
+        }
+        return pages, media
 
     def image(self, version, path):
-        self.version(version)
+        seq = self.version(version)
         check(isinstance(path, str) and IMAGE.fullmatch(path), "找不到图片", 404)
-        return self._image(path)
+        _, media = self._files(seq)
+        check(path in media, "找不到图片", 404)
+        return self.store.load(media[path], ".img")
 
     def overview(self, version="published"):
         seq = self.version(version)
@@ -404,15 +427,13 @@ class Session:
         )
 
     def export(self, version="published"):
-        seq = self.version(version)
+        pages, media = self._files(self.version(version))
         out = io.BytesIO()
         with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
-            for page, p in self._pages(seq).items():
-                archive.writestr(
-                    page + ".md", self.store.load(self._row(page, p["revision"])["blob"])
-                )
-            for row in self.sql("SELECT path FROM media WHERE lib=?"):
-                archive.writestr(row["path"], self._image(row["path"]))
+            for page, blob in pages.items():
+                archive.writestr(page + ".md", self.store.load(blob))
+            for path, blob in media.items():
+                archive.writestr(path, self.store.load(blob, ".img"))
         return out.getvalue()
 
     def _position(self, page, revision, quote, start):

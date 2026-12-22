@@ -139,6 +139,19 @@ def _target(t):
     return unquote(url).removeprefix("./")
 
 
+def _image_path(token):
+    path = unquote(token.attrGet("src") or "")
+    return path if IMAGE.fullmatch(path) else None
+
+
+def image_paths(body):
+    """Follow the same Markdown tokens and local path rules as the reader."""
+    for block in _engine().parse(body):
+        for token in block.children or ():
+            if token.type == "image" and (path := _image_path(token)):
+                yield path
+
+
 def render(body, catalog=None, current=None):
     engine = _engine()
     env = {}
@@ -153,10 +166,10 @@ def render(body, catalog=None, current=None):
         broken = False
         for token in block.children or ():
             if token.type == "image":
-                src = unquote(token.attrGet("src") or "")
+                src = _image_path(token)
                 alt = token.content
                 token.attrs = {}
-                if IMAGE.fullmatch(src):
+                if src:
                     token.attrSet("data-src", src)
                     token.attrSet("alt", alt)
                 else:
