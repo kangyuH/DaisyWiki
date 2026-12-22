@@ -213,12 +213,116 @@ class LibraryTests(unittest.TestCase):
         self.assertIn('data-page="notes"', doc_view["html"])
 
 
+class EditionImageTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.store = Store(tmp.name)
+        self.admin = Identity("Reviewer", "admin", ("atlas",))
+        self.reader = Identity("Reader", "reader", ("atlas",))
+        self.media = {
+            "assets/first.png": b"original",
+            "assets/second.jpg": b"replacement",
+            "assets/shared.webp": b"shared",
+            "assets/unused.gif": b"unused",
+        }
+        self.store.create(
+            "atlas",
+            "Maps",
+            [
+                doc("map", "![original](assets/first.png) ![key](assets/shared.webp)", title="Map"),
+                doc("key", "![key](assets/shared.webp)", title="Key"),
+            ],
+            media=self.media,
+            publish=True,
+        )
+
+    def assert_images(self, session, version, *paths):
+        with zipfile.ZipFile(io.BytesIO(session.export(version))) as archive:
+            self.assertCountEqual(archive.namelist(), ["map.md", "key.md", *paths])
+            for path, data in self.media.items():
+                if path in paths:
+                    self.assertEqual(archive.read(path), data)
+                    self.assertEqual(session.image(version, path), data)
+                else:
+                    with self.assertRaises(Problem) as error:
+                        session.image(version, path)
+                    self.assertEqual(error.exception.status, 404)
+
+    def test_replacement_and_removal_follow_the_requested_page_revisions(self):
+        with self.store.session(self.admin, "atlas", True) as s:
+            self.assert_images(s, 1, "assets/first.png", "assets/shared.webp")
+            s.save(1, [doc("map", "![new](assets/second.jpg)", 1)], "Replace")
+            self.assert_images(s, "published", "assets/first.png", "assets/shared.webp")
+            self.assert_images(s, "draft", "assets/second.jpg", "assets/shared.webp")
+            s.publish(2, "Second")
+            s.save(2, [doc("map", "Text", 2), doc("key", "Legend", 1)], "Remove")
+            self.assert_images(s, "draft")
+        # A restored database has no new index or per-page attachment field.
+        with Store(self.store.root).session(self.reader, "atlas") as s:
+            self.assert_images(s, 1, "assets/first.png", "assets/shared.webp")
+            self.assert_images(s, 2, "assets/second.jpg", "assets/shared.webp")
+            self.assert_images(s, "published", "assets/second.jpg", "assets/shared.webp")
+            for method, args in ((s.export, ()), (s.image, ("assets/second.jpg",))):
+                for version, status in (("draft", 403), (3, 404)):
+                    with self.assertRaises(Problem) as error:
+                        method(version, *args)
+                    self.assertEqual(error.exception.status, status)
+
+    def test_publication_does_not_change_an_open_read_transaction(self):
+        with self.store.session(self.reader, "atlas") as previous:
+            with self.store.session(self.admin, "atlas", True) as writer:
+                writer.save(1, [doc("map", "![new](assets/second.jpg)", 1)], "Replace")
+                writer.publish(2, "Updated")
+            self.assert_images(previous, "published", "assets/first.png", "assets/shared.webp")
+        with self.store.session(self.reader, "atlas") as current:
+            self.assert_images(current, "published", "assets/second.jpg", "assets/shared.webp")
+            self.assert_images(current, 1, "assets/first.png", "assets/shared.webp")
+
+    def test_only_rendered_local_images_count(self):
+        body = (
+            "![map][ref]\n\n[ref]: assets/%66irst.png\n\n"
+            "`![sample](assets/unused.gif)`\n\n"
+            "~~~\n![example](assets/unused.gif)\n~~~\n\n"
+            "[ordinary](assets/unused.gif) ![remote](https://example.org/assets/unused.gif)\n"
+            "![absent](assets/missing.png)"
+        )
+        with self.store.session(self.admin, "atlas", True) as s:
+            s.save(1, [doc("map", body, 1)], "Use a reference link")
+            self.assertIn('data-src="assets/first.png"', s.read("map", "draft", web=True)["html"])
+            self.assert_images(s, "draft", "assets/first.png", "assets/shared.webp")
+
+    def test_identical_page_bytes_do_not_share_attachment_grants_or_files(self):
+        self.store.create(
+            "other",
+            "Other",
+            [doc("key", "![key](assets/shared.webp)", title="Key", order=2)],
+            media={"assets/shared.webp": b"other library", "assets/first.png": b"orphan"},
+            publish=True,
+        )
+        with self.store.session(self.reader, "atlas") as s:
+            self.assertEqual(s.image(1, "assets/shared.webp"), b"shared")
+            key_blob = s._row("key", 1)["blob"]
+        with self.store.session(Identity("Guest", "reader", ("other",)), "other") as s:
+            self.assertEqual(s._row("key", 1)["blob"], key_blob)
+            self.assertEqual(s.image(1, "assets/shared.webp"), b"other library")
+            with self.assertRaises(Problem) as error:
+                s.image(1, "assets/first.png")
+            self.assertEqual(error.exception.status, 404)
+
+
 class HttpTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         s = Store(self.tmp.name)
-        s.create("test", "Test", [doc("page", "BODY", title="Demo")], publish=True)
+        s.create(
+            "test",
+            "Test",
+            [doc("page", "BODY", title="Demo")],
+            media={"assets/proof.png": b"draft-only"},
+            publish=True,
+        )
         self.token = "unittest-only-" + self.id()
         self.app = App(
             s,
@@ -252,6 +356,19 @@ class HttpTests(unittest.TestCase):
 
         out = b"".join(self.app({**env, **extra}, start))
         return status[0], out
+
+    def test_reader_cannot_download_a_later_draft_image(self):
+        with self.app.store.session(Identity("Writer", "editor", ("test",)), "test", True) as s:
+            s.save(1, [doc("page", "![draft](assets/proof.png)", 1)], "Draft only")
+        for version in ("published", 1):
+            args = dict(library="test", version=version)
+            status, data = self.request("/api/export", args)
+            self.assertEqual(status, 200)
+            with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                self.assertEqual(archive.namelist(), ["page.md"])
+            status, data = self.request("/api/image", dict(args, path="assets/proof.png"))
+            self.assertEqual(status, 404)
+            self.assertNotIn(b"draft-only", data)
 
     def test_no_anonymous_data(self):
         for path in ["/api/read", "/api/libraries", "/api/export", "/mcp"]:
